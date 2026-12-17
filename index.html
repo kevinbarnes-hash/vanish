@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Vanish">
+<meta name="theme-color" content="#000000">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<title>Vanish</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    overscroll-behavior: none; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    color: #e8eef2;
+  }
+  #stage { position: fixed; inset: 0; overflow: hidden; background: #000; }
+  video {
+    position: absolute; left: 50%; top: 50%; width: 100%; height: 100%;
+    object-fit: fill; transform-origin: 50% 50%; transform: translate(-50%, -50%); will-change: transform;
+    opacity: 0; transition: opacity .9s ease;
+  }
+  .live video { opacity: 1; }
+  #rim { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; opacity: 0; transition: opacity .9s ease; }
+  .live #rim { opacity: 1; }
+
+  /* cloak shimmer: one sweep when the feed appears */
+  #shimmer {
+    position: absolute; inset: -20%; pointer-events: none; opacity: 0;
+    background: linear-gradient(115deg, transparent 35%, rgba(190,230,255,.55) 48%, rgba(255,255,255,.9) 50%, rgba(190,230,255,.55) 52%, transparent 65%);
+    transform: translateX(-110%);
+  }
+  .live #shimmer { animation: sweep 1.1s ease-out 1; }
+  @keyframes sweep {
+    0% { opacity: 1; transform: translateX(-110%); }
+    100% { opacity: 0; transform: translateX(110%); }
+  }
+
+  #start {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; text-align: center;
+    padding: max(24px, env(safe-area-inset-top)) 28px max(24px, env(safe-area-inset-bottom));
+    background: radial-gradient(ellipse at 50% 40%, #16202a 0%, #05080b 70%);
+    transition: opacity .5s ease;
+  }
+  .live #start { opacity: 0; pointer-events: none; }
+  #start h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .42em; text-indent: .42em; text-transform: uppercase; color: #9fc4d8; }
+  #go {
+    width: 132px; height: 132px; border-radius: 50%; border: 1px solid rgba(159,196,216,.55);
+    background: rgba(159,196,216,.07); color: #e8eef2; font: inherit; font-size: 14px;
+    letter-spacing: .2em; text-indent: .2em; text-transform: uppercase;
+    box-shadow: 0 0 0 10px rgba(159,196,216,.04), 0 0 40px rgba(120,190,230,.18) inset;
+  }
+  #go:active { background: rgba(159,196,216,.18); }
+  #msg { max-width: 30ch; font-size: 14px; line-height: 1.45; color: #8fa3b0; min-height: 3em; text-wrap: balance; }
+  #msg.err { color: #ffb4a3; }
+
+  #hint {
+    position: absolute; left: 50%; bottom: calc(28px + env(safe-area-inset-bottom));
+    transform: translateX(-50%); padding: 10px 16px; border-radius: 999px;
+    background: rgba(0,0,0,.55); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    font-size: 13px; line-height: 1.4; text-align: center; width: max-content; max-width: calc(100vw - 72px);
+    border-radius: 18px; pointer-events: none; opacity: 0; transition: opacity .4s ease;
+  }
+  #hint.show { opacity: 1; }
+  @media (prefers-reduced-motion: reduce) {
+    video, #start, #hint { transition: none; }
+    .live #shimmer { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="cam" playsinline muted autoplay></video>
+  <canvas id="rim"></canvas>
+  <div id="shimmer"></div>
+  <div id="hint">Pinch to match scale · drag to line up · double-tap to re-centre</div>
+  <div id="start">
+    <h1>Vanish</h1>
+    <button id="go" type="button">Engage</button>
+    <div id="msg">Hold the phone up and look through it.</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const stage = document.getElementById('stage');
+  const video = document.getElementById('cam');
+  const msg = document.getElementById('msg');
+  const hint = document.getElementById('hint');
+  const go = document.getElementById('go');
+
+  // Assumed field of view along the camera's long side (typical phone main lens).
+  const LONG_FOV = 68 * Math.PI / 180;
+  const MIN_ZOOM = 1, MAX_ZOOM = 8;
+
+  // Calibration the viewer sets by hand; remembered on this device.
+  const cal = { zoom: 3, x: 0, y: 0 };
+  try { Object.assign(cal, JSON.parse(localStorage.getItem('vanish-cal') || '{}')); } catch (e) {}
+  const save = () => { try { localStorage.setItem('vanish-cal', JSON.stringify(cal)); } catch (e) {} };
+
+  // Tilt since the last re-centre, in radians, integrated from the gyroscope.
+  const tilt = { x: 0, y: 0 };
+  // Same rotation, kept separately for the phone's inner walls (never rewound by the picture's edge).
+  const lean = { x: 0, y: 0 };
+  const rim = document.getElementById('rim');
+  let lastMotion = 0;
+
+  const fail = text => { msg.textContent = text; msg.classList.add('err'); };
+
+  async function start() {
+    msg.classList.remove('err');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return fail(window.isSecureContext
+        ? 'This browser has no camera access.'
+        : 'The camera only works over https. Open this page from an https address.');
+    }
+    // Motion permission must be asked for inside the tap (iOS).
+    let motionOK = true;
+    try {
+      if (window.DeviceMotionEvent && typeof DeviceMotionEvent.requestPermission === 'function') {
+        motionOK = (await DeviceMotionEvent.requestPermission()) === 'granted';
+      }
+    } catch (e) { motionOK = false; }
+
+    msg.textContent = 'Starting camera…';
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } }
+      });
+    } catch (e) {
+      return fail(e && e.name === 'NotAllowedError'
+        ? 'Camera access was refused. Allow it in the browser settings, then try again.'
+        : e && (e.name === 'NotFoundError' || e.name === 'OverconstrainedError')
+          ? 'No camera found here. Open this page on your phone.'
+          : 'Could not start the camera (' + ((e && e.name) || 'unknown error') + ').');
+    }
+    video.srcObject = stream;
+    try { await video.play(); } catch (e) {}
+
+    if (motionOK) window.addEventListener('devicemotion', onMotion);
+    try { if (stage.requestFullscreen) await stage.requestFullscreen({ navigationUI: 'hide' }); } catch (e) {}
+    keepAwake();
+    stage.classList.add('live');
+    flashHint(4500);
+    requestAnimationFrame(frame);
+  }
+
+  let wakeLock = null;
+  async function keepAwake() {
+    try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && stage.classList.contains('live')) {
+      keepAwake(); tilt.x = tilt.y = 0; lean.x = lean.y = 0; lastMotion = 0;
+    }
+  });
+
+  function onMotion(e) {
+    const r = e.rotationRate;
+    if (!r || r.alpha == null) return;
+    const now = e.timeStamp;
+    const dt = lastMotion ? Math.min((now - lastMotion) / 1000, 0.1) : 0;
+    lastMotion = now;
+    // Tilt compensation is worked out for portrait only.
+    const angle = (screen.orientation && screen.orientation.angle) || 0;
+    if (angle !== 0) { tilt.x = tilt.y = 0; lean.x = lean.y = 0; return; }
+    const k = Math.PI / 180;
+    // Tilt eases back to centre over a few seconds, so a slow turn or gyro
+    // drift never leaves the view stuck off to one side.
+    const ease = Math.exp(-dt / 2.5);
+    tilt.x = (tilt.x + r.alpha * k * dt) * ease;   // about the phone's left-right axis
+    tilt.y = (tilt.y + r.beta * k * dt) * ease;    // about the phone's top-bottom axis
+    lean.x = clamp(tilt.x, -0.6, 0.6);
+    lean.y = clamp(tilt.y, -0.6, 0.6);
+  }
+
+  function frame() {
+    const W = stage.clientWidth, H = stage.clientHeight;
+    const vw = video.videoWidth || W, vh = video.videoHeight || H;
+    const cover = Math.max(W / vw, H / vh);
+    const dw = vw * cover * cal.zoom, dh = vh * cover * cal.zoom;
+    const maxX = Math.max(0, (dw - W) / 2), maxY = Math.max(0, (dh - H) / 2);
+
+    // Turning the phone pans the camera; slide the picture the other way so
+    // what is straight behind the screen stays put.
+    const f = (Math.max(dw, dh) / 2) / Math.tan(LONG_FOV / 2);
+    let sx = -f * Math.tan(tilt.y), sy = -f * Math.tan(tilt.x);
+
+    // Keep within the picture, and stop the tilt winding up past the edge.
+    const cx = clamp(cal.x + sx, -maxX, maxX), cy = clamp(cal.y + sy, -maxY, maxY);
+    if (cx !== cal.x + sx) tilt.y = Math.atan(-(cx - cal.x) / f);
+    if (cy !== cal.y + sy) tilt.x = Math.atan(-(cy - cal.y) / f);
+
+    const bw = Math.round(vw * cover) + 'px', bh = Math.round(vh * cover) + 'px';
+    if (video.style.width !== bw) video.style.width = bw;
+    if (video.style.height !== bh) video.style.height = bh;
+    video.style.transform = `translate(-50%,-50%) translate3d(${cx.toFixed(1)}px,${cy.toFixed(1)}px,0) scale(${cal.zoom.toFixed(3)})`;
+    drawRim(W, H, { cx, cy, s: cover * cal.zoom, vw, vh });
+    requestAnimationFrame(frame);
+  }
+
+  // The phone drawn as a hollow shell. The wall between the screen edge and
+  // the rear opening is built from nested rounded rings, each one a slice of
+  // the phone's cross-section, so the corners come out moulded and the whole
+  // tub shifts in perspective as the phone turns.
+  const Q = 0.6;                                   // perspective strength
+  const persp = t => t * (1 + Q) / (1 + Q * t);
+  const groove = Array.from({ length: 96 }, (_, i) => 1 + 0.05 * Math.sin(i * 12.9898) * Math.cos(i * 4.1414));
+
+  // Cross-section, front (t=0) to back (t=1): polished lip, black display
+  // stack, bright ledge, machined chassis darkening with depth, rear lip.
+  function material(t, i) {
+    if (t < 0.045) return [205, 210, 216];
+    if (t < 0.27) { const v = 9 + 14 * (t - 0.045) / 0.225; return [v, v + 1, v + 3]; }
+    if (t < 0.30) return [168, 174, 181];
+    if (t < 0.33) return [34, 36, 40];
+    if (t > 0.965) return [176, 183, 191];
+    const d = (t - 0.33) / 0.635, v = (104 - 70 * Math.pow(d, 0.8)) * groove[i % 96];
+    return [v, v * 1.03, v * 1.08];
+  }
+
+  const fullScreen = () => navigator.standalone === true || document.fullscreenElement != null ||
+    (window.matchMedia && (matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches));
+
+  function drawRim(W, H, view) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (rim.width !== Math.round(W * dpr) || rim.height !== Math.round(H * dpr)) {
+      rim.width = Math.round(W * dpr); rim.height = Math.round(H * dpr);
+    }
+    const g = rim.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, W, H);
+
+    const depth = Math.round(Math.min(W, H) * 0.115);
+    const rIn = Math.min(W, H) * 0.075;
+    const rOut = fullScreen() ? Math.min(W, H) * 0.14 : Math.min(W, H) * 0.035;
+    const ox = clamp(-depth * 1.8 * Math.tan(lean.y), -depth * 0.6, depth * 0.6);
+    const oy = clamp(-depth * 1.8 * Math.tan(lean.x), -depth * 0.6, depth * 0.6);
+    const fx = ox / depth, fy = oy / depth;
+
+    const ring = t => {
+      const p = persp(t);
+      return { l: p * (depth + ox), t: p * (depth + oy), r: W - p * (depth - ox), b: H - p * (depth - oy), rad: rOut + (rIn - rOut) * p };
+    };
+    const trace = R => {
+      g.moveTo(R.l + R.rad, R.t);
+      g.arcTo(R.r, R.t, R.r, R.b, R.rad); g.arcTo(R.r, R.b, R.l, R.b, R.rad);
+      g.arcTo(R.l, R.b, R.l, R.t, R.rad); g.arcTo(R.l, R.t, R.r, R.t, R.rad);
+      g.closePath();
+    };
+    const back = ring(1);
+
+    // How strongly each inner wall is lit: light falls from the upper front,
+    // so the top wall sits in shadow and the bottom one catches it. A wall
+    // turned toward the viewer brightens.
+    const lit = {
+      T: 0.5 * (1 + 0.5 * fy), B: 1.25 * (1 - 0.3 * fy),
+      L: 0.78 * (1 + 0.4 * fx), R: 1.0 * (1 - 0.4 * fx)
+    };
+    const rgb = (c, k) => `rgb(${Math.min(255, c[0] * k) | 0},${Math.min(255, c[1] * k) | 0},${Math.min(255, c[2] * k) | 0})`;
+
+    g.save();
+    g.beginPath(); g.rect(0, 0, W, H); trace(back); g.clip('evenodd');
+    g.fillStyle = '#050607'; g.fillRect(0, 0, W, H);
+
+    const N = Math.max(24, Math.round(depth * 1.3));
+    g.lineWidth = depth * (1 + Q) / N * 2 + 0.75;
+    for (let i = 0; i <= N; i++) {
+      const t = i / N, R = ring(t), c = material(t, i);
+      const mx = (R.l + R.r) / 2, my = (R.t + R.b) / 2, hw = (R.r - R.l) / 2, hh = (R.b - R.t) / 2;
+      let paint;
+      if (g.createConicGradient) {
+        const a = Math.atan2(hh - R.rad * 0.29, hw - R.rad * 0.29) / (2 * Math.PI);
+        const w = clamp(R.rad * 0.5 / Math.hypot(hw, hh), 0.01, 0.2) / (2 * Math.PI);
+        paint = g.createConicGradient(0, mx, my);
+        const stops = [[0, 'R'], [a - w, 'R'], [a + w, 'B'], [0.5 - a - w, 'B'], [0.5 - a + w, 'L'],
+                       [0.5 + a - w, 'L'], [0.5 + a + w, 'T'], [1 - a - w, 'T'], [1 - a + w, 'R'], [1, 'R']];
+        for (const [o, side] of stops) paint.addColorStop(clamp(o, 0, 1), rgb(c, lit[side]));
+      } else {
+        paint = g.createLinearGradient(R.l, R.t, R.r, R.b);
+        paint.addColorStop(0, rgb(c, (lit.T + lit.L) / 2)); paint.addColorStop(1, rgb(c, (lit.B + lit.R) / 2));
+      }
+      g.strokeStyle = paint;
+      g.beginPath(); trace(R); g.stroke();
+    }
+
+    // Fittings seen from the inside: button housings, ribs, speaker and port.
+    const at = (side, t, f) => {
+      const R = ring(t);
+      if (side === 'L' || side === 'R') return [side === 'L' ? R.l : R.r, R.t + R.rad + (R.b - R.t - 2 * R.rad) * f];
+      return [R.l + R.rad + (R.r - R.l - 2 * R.rad) * f, side === 'T' ? R.t : R.b];
+    };
+    const plate = (side, t0, t1, f0, f1, fill, edge) => {
+      const q = [at(side, t0, f0), at(side, t1, f0), at(side, t1, f1), at(side, t0, f1)];
+      g.beginPath(); g.moveTo(q[0][0], q[0][1]);
+      for (let i = 1; i < 4; i++) g.lineTo(q[i][0], q[i][1]);
+      g.closePath(); g.fillStyle = fill; g.fill();
+      if (edge) { g.strokeStyle = edge; g.lineWidth = 0.75; g.stroke(); }
+    };
+    const dark = 'rgba(0,0,0,.5)', hi = 'rgba(255,255,255,.16)';
+    plate('R', 0.46, 0.82, 0.24, 0.35, dark, hi);                    // side button
+    plate('L', 0.46, 0.82, 0.15, 0.19, dark, hi);                    // action button
+    plate('L', 0.46, 0.82, 0.24, 0.31, dark, hi);                    // volume up
+    plate('L', 0.46, 0.82, 0.335, 0.405, dark, hi);                  // volume down
+    plate('B', 0.5, 0.84, 0.43, 0.57, dark, hi);                     // port
+    for (let i = 0; i < 6; i++) {                                    // speaker slots
+      plate('B', 0.55, 0.8, 0.66 + i * 0.045, 0.68 + i * 0.045, 'rgba(0,0,0,.6)');
+      plate('B', 0.55, 0.8, 0.12 + i * 0.045, 0.14 + i * 0.045, 'rgba(0,0,0,.6)');
+    }
+    for (const side of ['L', 'R', 'T', 'B']) {                       // structural ribs
+      const fs = side === 'T' ? [0.2, 0.5, 0.8] : side === 'B' ? [0.03, 0.97] : [0.55, 0.7, 0.85];
+      for (const f of fs) {
+        plate(side, 0.36, 0.95, f - 0.004, f + 0.004, 'rgba(0,0,0,.4)');
+        plate(side, 0.36, 0.95, f + 0.004, f + 0.008, 'rgba(255,255,255,.1)');
+      }
+    }
+
+    // The scene mirrored faintly in the walls, as polished metal and glass would.
+    if (view && video.videoWidth) {
+      const k = 2.4;
+      const scene = (ax, ay, aw, ah, dx, dy, dw, dh) => {
+        let u = view.vw / 2 + (ax - W / 2 - view.cx) / view.s, v = view.vh / 2 + (ay - H / 2 - view.cy) / view.s;
+        let uw = aw / view.s, vh2 = ah / view.s;
+        const u0 = clamp(u, 0, view.vw), v0 = clamp(v, 0, view.vh);
+        const u1 = clamp(u + uw, 0, view.vw), v1 = clamp(v + vh2, 0, view.vh);
+        if (u1 - u0 < 1 || v1 - v0 < 1) return;
+        try {
+          g.drawImage(video, u0, v0, u1 - u0, v1 - v0,
+            dx + dw * (u0 - u) / uw, dy + dh * (v0 - v) / vh2, dw * (u1 - u0) / uw, dh * (v1 - v0) / vh2);
+        } catch (e) {}
+      };
+      const wallClip = pts => { g.beginPath(); g.moveTo(pts[0], pts[1]); for (let i = 2; i < 8; i += 2) g.lineTo(pts[i], pts[i + 1]); g.closePath(); g.clip(); };
+      const B = back, wl = B.l, wr = W - B.r, wt = B.t, wb = H - B.b;
+      const il = B.l + rIn, ir = B.r - rIn, it = B.t + rIn, ib = B.b - rIn;
+      g.globalCompositeOperation = 'screen';
+      g.save(); wallClip([0, 0, il, it, il, ib, 0, H]); g.globalAlpha = 0.15 * lit.L;
+      g.translate(B.l, 0); g.scale(-1 / k, 1); scene(B.l, 0, wl * k, H, 0, 0, wl * k, H); g.restore();
+      g.save(); wallClip([W, 0, ir, it, ir, ib, W, H]); g.globalAlpha = 0.15 * lit.R;
+      g.translate(B.r, 0); g.scale(-1 / k, 1); scene(B.r - wr * k, 0, wr * k, H, -wr * k, 0, wr * k, H); g.restore();
+      g.save(); wallClip([0, 0, W, 0, ir, it, il, it]); g.globalAlpha = 0.15 * lit.T;
+      g.translate(0, B.t); g.scale(1, -1 / k); scene(0, B.t, W, wt * k, 0, 0, W, wt * k); g.restore();
+      g.save(); wallClip([0, H, W, H, ir, ib, il, ib]); g.globalAlpha = 0.15 * lit.B;
+      g.translate(0, B.b); g.scale(1, -1 / k); scene(0, B.b - wb * k, W, wb * k, 0, -wb * k, W, wb * k); g.restore();
+      g.globalCompositeOperation = 'source-over';
+    }
+    g.restore();
+
+    // Soft shadow just inside the rear opening, then its bright lip.
+    g.save();
+    g.beginPath(); trace(back); g.clip();
+    g.shadowColor = 'rgba(0,0,0,.8)'; g.shadowBlur = depth * 0.45;
+    g.strokeStyle = 'rgba(0,0,0,.7)'; g.lineWidth = 4;
+    g.beginPath(); trace(back); g.stroke();
+    g.restore();
+    g.strokeStyle = 'rgba(225,235,245,.55)'; g.lineWidth = 1;
+    g.beginPath(); trace(back); g.stroke();
+  }
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  // Gestures: one finger drags, two pinch, double-tap re-centres.
+  const pts = new Map();
+  let pinch = null, moved = false, lastTap = 0, hintTimer = 0;
+
+  stage.addEventListener('pointerdown', e => {
+    if (!stage.classList.contains('live')) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    moved = false;
+    if (pts.size === 2) pinch = { d: spread(), zoom: cal.zoom };
+  });
+  stage.addEventListener('pointermove', e => {
+    const p = pts.get(e.pointerId);
+    if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    p.x = e.clientX; p.y = e.clientY;
+    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    if (pts.size === 1) { cal.x += dx; cal.y += dy; }
+    else if (pinch) cal.zoom = clamp(pinch.zoom * spread() / pinch.d, MIN_ZOOM, MAX_ZOOM);
+  });
+  const up = e => {
+    if (!pts.delete(e.pointerId)) return;
+    if (pts.size < 2) pinch = null;
+    if (pts.size === 0) {
+      if (moved) { limitOffset(); save(); }
+      else if (e.type === 'pointerup') {
+        const now = performance.now();
+        if (now - lastTap < 320) { tilt.x = tilt.y = 0; lean.x = lean.y = 0; cal.x = cal.y = 0; save(); lastTap = 0; }
+        else { lastTap = now; flashHint(2600); }
+      }
+    }
+  };
+  stage.addEventListener('pointerup', up);
+  stage.addEventListener('pointercancel', up);
+
+  function spread() {
+    const [a, b] = [...pts.values()];
+    return Math.hypot(a.x - b.x, a.y - b.y) || 1;
+  }
+  function limitOffset() {
+    const W = stage.clientWidth, H = stage.clientHeight;
+    const vw = video.videoWidth || W, vh = video.videoHeight || H;
+    const cover = Math.max(W / vw, H / vh);
+    cal.x = clamp(cal.x, -(vw * cover * cal.zoom - W) / 2, (vw * cover * cal.zoom - W) / 2);
+    cal.y = clamp(cal.y, -(vh * cover * cal.zoom - H) / 2, (vh * cover * cal.zoom - H) / 2);
+  }
+  function flashHint(ms) {
+    hint.classList.add('show');
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => hint.classList.remove('show'), ms);
+  }
+
+  go.addEventListener('click', start);
+  // Desktop testing: wheel zooms.
+  stage.addEventListener('wheel', e => {
+    cal.zoom = clamp(cal.zoom * (e.deltaY < 0 ? 1.08 : 0.93), MIN_ZOOM, MAX_ZOOM); limitOffset(); save();
+  }, { passive: true });
+})();
+</script>
+</body>
+</html>
