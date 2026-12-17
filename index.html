@@ -115,7 +115,7 @@
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
-    <div id="ver">v12</div>
+    <div id="ver">v13</div>
   </div>
 </div>
 
@@ -208,6 +208,14 @@
   function onMotion(e) {
     const a = e.accelerationIncludingGravity;
     if (a && a.z != null) lyingFlat = Math.abs(a.z) > 8.6 && Math.hypot(a.x, a.y) < 3;
+    // Log acceleration along gravity, to work out afterwards how high the
+    // phone was at each moment before it was set down.
+    const ac = e.acceleration;
+    if (a && ac && ac.x != null && a.x != null) {
+      const gx = a.x - ac.x, gy = a.y - ac.y, gz = a.z - ac.z, gm = Math.hypot(gx, gy, gz) || 1;
+      motionLog.push({ t: performance.now(), a: (ac.x * gx + ac.y * gy + ac.z * gz) / gm });
+      if (motionLog.length > 420) motionLog.splice(0, 60);
+    }
     const rr = e.rotationRate;
     if (rr && rr.alpha != null) spin += (Math.hypot(rr.alpha, rr.beta, rr.gamma || 0) - spin) * 0.2;
     const r = e.rotationRate;
@@ -264,7 +272,9 @@
   const probe = document.createElement('canvas'); probe.width = probe.height = 16;
   const pctx = probe.getContext('2d', { willReadFrequently: true });
   const ring = [];
-  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0, lyingFlat = false, darkLuma = 0, spin = 0;
+  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0, lyingFlat = false, darkLuma = 0, spin = 0, autoZoom = 0;
+  const motionLog = [];
+  const PT_PER_MM = 5.5;                           // iPhone screens: points per millimetre
 
   function watchLight(now) {
     if (!video.videoWidth || now - lastProbe < 100) return;
@@ -299,22 +309,70 @@
     if (slot.c.width !== w || slot.c.height !== h) { slot.c.width = w; slot.c.height = h; }
     try { slot.c.getContext('2d').drawImage(video, 0, 0, w, h); slot.t = now; slot.luma = luma; slot.hover = lyingFlat && spin < 25; } catch (e) { slot.t = 0; }
   }
+  const showStill = f => {
+    still.width = f.c.width; still.height = f.c.height;
+    still.getContext('2d').drawImage(f.c, 0, 0);
+  };
   function freeze(now) {
     const usable = ring.filter(f => f && f.t);
     if (!usable.length) return;
-    // The best frame is one taken while the phone hovered flat and steady over
-    // the surface, about a second and a half before it touched down: high
-    // enough to be in focus and to cover the whole area under the phone.
+    // First guess, shown at once: a frame from a flat, steady hover about a
+    // second and a half before touchdown.
     const top = Math.max(...usable.map(f => f.luma));
     const lit = usable.filter(f => now - f.t > 500 && f.luma >= top * 0.7);
     const near = (list, age) => list.sort((a, b) => Math.abs(now - a.t - age) - Math.abs(now - b.t - age))[0];
-    const pick = near(lit.filter(f => f.hover), 1500) || near(lit, 1200) || usable.sort((a, b) => b.luma - a.luma)[0];
-    still.width = pick.c.width; still.height = pick.c.height;
-    still.getContext('2d').drawImage(pick.c, 0, 0);
-    frozen = true; brightRun = 0;
+    showStill(near(lit.filter(f => f.hover), 1500) || near(lit, 1200) || usable.sort((a, b) => b.luma - a.luma)[0]);
+    frozen = true; brightRun = 0; autoZoom = 0;
     if (calSurf.x == null) surfDefault();
     cal = calSurf;
     stage.classList.add('frozen');
+    // Half a second later the phone is at rest, which is what the height
+    // estimate needs: then choose the frame by height and size it to match.
+    setTimeout(() => refine(now, top), 500);
+  }
+
+  // Height of the phone above the surface at earlier moments, in millimetres:
+  // acceleration integrated twice, backwards from rest on the surface.
+  function heightsBefore(T) {
+    const m = motionLog;
+    const rest = m.filter(q => q.t > T + 150 && q.t < T + 480);
+    if (rest.length < 5) return null;
+    const bias = rest.reduce((n, q) => n + q.a, 0) / rest.length;
+    let i = m.length - 1;
+    while (i > 0 && m[i].t > T + 120) i--;
+    const out = [];
+    let v = 0, h = 0;
+    for (; i > 0; i--) {
+      const dt = (m[i].t - m[i - 1].t) / 1000;
+      if (dt <= 0 || dt > 0.1) break;
+      v -= (m[i].a - bias) * dt;
+      h -= v * dt;
+      out.push({ t: m[i - 1].t, h: Math.abs(h) * 1000 });
+    }
+    if (out.length < 20) return null;
+    return t => out.reduce((best, q) => Math.abs(q.t - t) < Math.abs(best.t - t) ? q : best).h;
+  }
+  function refine(T, top) {
+    if (!frozen) return;
+    const heightAt = heightsBefore(T);
+    if (!heightAt) return;
+    const lit = ring.filter(f => f && f.t && f.t < T - 150 && f.luma >= top * 0.7);
+    lit.forEach(f => { f.h = heightAt(f.t); });
+    // About 20 cm is the closest the camera can be and still see the whole
+    // area the phone will cover (it looks out from the top corner).
+    const ok = lit.filter(f => f.h >= 150 && f.h <= 450).sort((a, b) => Math.abs(a.h - 210) - Math.abs(b.h - 210))[0];
+    const pick = ok || lit.filter(f => f.h >= 110 && f.h <= 700).sort((a, b) => b.h - a.h)[0];
+    if (!pick) return;
+    showStill(pick);
+    // Life-size: the strip of surface the camera saw from that height, drawn at the screen's real scale.
+    const W = stage.clientWidth, H = stage.clientHeight;
+    const cover = Math.max(W / video.videoWidth, H / video.videoHeight);
+    const seenMm = 2 * pick.h * Math.tan(LONG_FOV / 2);
+    const drawnPt = Math.max(video.videoWidth, video.videoHeight) * cover;
+    autoZoom = clamp(PT_PER_MM * seenMm / drawnPt, MIN_ZOOM, MAX_ZOOM);
+    calSurf.zoom = clamp(autoZoom * (calSurf.gain || 1), MIN_ZOOM, MAX_ZOOM);
+    limitOffset();
+    flashHint(2600, 'Surface captured from about ' + Math.round(pick.h / 10) + ' cm');
   }
 
   // The phone drawn as a hollow shell. The wall between the screen edge and
@@ -466,6 +524,32 @@
     cast(depth * 1.1, depth * 0.3 - ox * 0.5, depth * 0.55 - oy * 0.5, 0.8);   // long soft shadow
     cast(depth * 0.3, depth * 0.08, depth * 0.14, 0.75);                        // tight contact shadow
     g.restore();
+
+    // A pane of glass across the back: a faint cool tint, soft diagonal
+    // reflections that slide across as the phone turns, and a bevelled edge
+    // where the glass meets the frame.
+    g.save();
+    g.beginPath(); trace(back); g.clip();
+    g.fillStyle = 'rgba(170,205,230,.05)'; g.fillRect(0, 0, W, H);
+    const slide = (lean.y * 1.4 - lean.x * 0.9) * W;
+    g.translate(W / 2 + ox, H / 2 + oy); g.rotate(-0.42);
+    const streak = (pos, half, alpha) => {
+      const x = pos * W + slide, gr = g.createLinearGradient(x - half, 0, x + half, 0);
+      gr.addColorStop(0, 'rgba(255,255,255,0)'); gr.addColorStop(0.5, `rgba(255,255,255,${alpha})`); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = gr; g.fillRect(x - half, -H * 1.5, half * 2, H * 3);
+    };
+    streak(-0.42, W * 0.3, 0.11);
+    streak(-0.08, W * 0.045, 0.09);
+    streak(0.62, W * 0.16, 0.06);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const bevel = g.createLinearGradient(back.l, back.t, back.r, back.b);
+    bevel.addColorStop(0, 'rgba(0,0,0,.55)'); bevel.addColorStop(0.45, 'rgba(255,255,255,.05)'); bevel.addColorStop(1, 'rgba(255,255,255,.6)');
+    g.strokeStyle = bevel; g.lineWidth = 3.5;
+    g.beginPath(); trace(back); g.stroke();
+    const inner = { l: back.l + 4, t: back.t + 4, r: back.r - 4, b: back.b - 4, rad: Math.max(2, back.rad - 4) };
+    g.strokeStyle = 'rgba(255,255,255,.13)'; g.lineWidth = 1;
+    g.beginPath(); trace(inner); g.stroke();
+    g.restore();
   }
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
@@ -533,7 +617,7 @@
     clearTimeout(holdTimer);
     if (pts.size < 2) pinch = null;
     if (pts.size === 0) {
-      if (moved) { limitOffset(); save(); }
+      if (moved) { if (frozen && autoZoom) calSurf.gain = calSurf.zoom / autoZoom; limitOffset(); save(); }
       else if (e.type === 'pointerup') {
         const now = performance.now();
         if (now - lastTap < 320) { tilt.x = tilt.y = 0; lean.x = lean.y = 0; if (frozen) surfDefault(); else cal.x = cal.y = 0; save(); lastTap = 0; }
@@ -555,7 +639,9 @@
     cal.x = clamp(cal.x, -(vw * cover * cal.zoom - W) / 2, (vw * cover * cal.zoom - W) / 2);
     cal.y = clamp(cal.y, -(vh * cover * cal.zoom - H) / 2, (vh * cover * cal.zoom - H) / 2);
   }
-  function flashHint(ms) {
+  const hintText = hint.textContent;
+  function flashHint(ms, text) {
+    hint.textContent = text || hintText;
     hint.classList.add('show');
     clearTimeout(hintTimer);
     hintTimer = setTimeout(() => hint.classList.remove('show'), ms);
