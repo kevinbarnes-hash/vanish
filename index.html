@@ -30,7 +30,7 @@
   #stage { position: fixed; top: 0; left: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
   video, #still {
     position: absolute; left: 50%; top: 50%; width: 100%; height: 100%;
-    object-fit: fill; transform-origin: 50% 50%; transform: translate(-50%, -50%); will-change: transform;
+    object-fit: cover; transform-origin: 50% 50%; transform: translate(-50%, -50%); will-change: transform;
     opacity: 0; transition: opacity .9s ease;
   }
   .live video { opacity: 1; }
@@ -78,6 +78,8 @@
     border-radius: 18px; pointer-events: none; opacity: 0; transition: opacity .4s ease;
   }
   #hint.show { opacity: 1; }
+  #diag { position: absolute; left: 0; right: 0; bottom: calc(8px + env(safe-area-inset-bottom)); text-align: center; font-size: 10px; color: rgba(255,255,255,.55); pointer-events: none; opacity: 0; transition: opacity .4s ease; text-shadow: 0 0 4px #000; }
+  #hint.show + #diag { opacity: 1; }
 
   #shot {
     position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
@@ -103,6 +105,7 @@
   <canvas id="rim"></canvas>
   <div id="shimmer"></div>
   <div id="hint">Pinch to match scale · drag to line up · double-tap to re-centre · hold for a Lock Screen picture</div>
+  <div id="diag"></div>
   <div id="shot">
     <img id="shotImg" alt="Lock Screen picture of the current view">
     <p id="shotMsg"></p>
@@ -115,7 +118,7 @@
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
-    <div id="ver">v14</div>
+    <div id="ver">v15</div>
   </div>
 </div>
 
@@ -173,10 +176,7 @@
     msg.textContent = 'Starting camera…';
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } }
-      });
+      stream = await openCamera();
     } catch (e) {
       return fail(e && e.name === 'NotAllowedError'
         ? 'Camera access was refused. Allow it in the browser settings, then try again.'
@@ -195,6 +195,28 @@
     requestAnimationFrame(frame);
   }
 
+  const openCamera = () => navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } }
+  });
+  // Coming back to the app, iOS can hand back a stalled or downsized camera
+  // feed. Start a fresh one, and forget everything remembered from before.
+  let restarting = false;
+  async function restartCamera() {
+    if (restarting) return;
+    restarting = true;
+    frozen = false; cal = calLive; stage.classList.remove('frozen');
+    ring.length = 0; ringI = 0; lumaRef = 0; brightRun = 0; motionLog.length = 0; autoZoom = 0;
+    try {
+      const old = video.srcObject;
+      const fresh = await openCamera();
+      video.srcObject = fresh;
+      if (old) old.getTracks().forEach(t => t.stop());
+      await video.play();
+    } catch (e) { lastError = 'camera: ' + (e && e.name); }
+    restarting = false;
+  }
+
   let wakeLock = null;
   async function keepAwake() {
     try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
@@ -202,6 +224,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && stage.classList.contains('live')) {
       keepAwake(); tilt.x = tilt.y = 0; lean.x = lean.y = 0; lastMotion = 0;
+      restartCamera();
     }
   });
 
@@ -236,7 +259,15 @@
     lean.y = clamp(tilt.y, -0.6, 0.6);
   }
 
+  let lastError = '', fitFix = 1, lastFitCheck = 0;
   function frame() {
+    try { render(); } catch (e) { lastError = String(e && e.message || e).slice(0, 60); }
+    requestAnimationFrame(frame);
+  }
+  function render() {
+    for (const c of [calLive, calSurf]) if (!isFinite(c.zoom) || c.zoom < MIN_ZOOM) c.zoom = c === calLive ? 3 : 2.6;
+    if (!isFinite(calLive.x) || !isFinite(calLive.y)) calLive.x = calLive.y = 0;
+    if (calSurf.x != null && (!isFinite(calSurf.x) || !isFinite(calSurf.y))) calSurf.x = calSurf.y = null;
     const W = stage.clientWidth, H = stage.clientHeight;
     const vw = video.videoWidth || W, vh = video.videoHeight || H;
     const cover = Math.max(W / vw, H / vh);
@@ -259,16 +290,28 @@
     if (video.style.height !== bh) video.style.height = bh;
     watchLight(performance.now());
     still.style.width = bw; still.style.height = bh;
-    still.style.transform = video.style.transform = `translate(-50%,-50%) translate3d(${cx.toFixed(1)}px,${cy.toFixed(1)}px,0) scale(${cal.zoom.toFixed(3)})`;
+    still.style.transform = video.style.transform = `translate(-50%,-50%) translate3d(${cx.toFixed(1)}px,${cy.toFixed(1)}px,0) scale(${(cal.zoom * fitFix).toFixed(3)})`;
     lastView = { W, H, cx, cy, dw, dh };
     drawRim(W, H, { cx, cy, s: cover * cal.zoom, vw, vh });
-    requestAnimationFrame(frame);
+
+    // Safety net: if what is actually on screen does not cover the screen,
+    // whatever the reason, scale it up until it does.
+    const now = performance.now();
+    if (now - lastFitCheck > 400) {
+      lastFitCheck = now;
+      const r = (frozen ? still : video).getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) {
+        const need = Math.max(W / r.width, H / r.height);
+        fitFix = need > 1.01 ? fitFix * need : (fitFix > 1 && need * fitFix < 0.99 ? 1 : fitFix);
+      }
+      diag.textContent = `v15 · cam ${video.videoWidth}×${video.videoHeight} · box ${Math.round(r.width)}×${Math.round(r.height)} · screen ${W}×${H} · zoom ${cal.zoom.toFixed(2)}${fitFix > 1 ? ' ×' + fitFix.toFixed(2) : ''} · ${frozen ? 'held' : 'live'}${lastError ? ' · ' + lastError : ''}`;
+    }
   }
 
   // Laid on a surface the camera sees nothing. So keep the last second or two
   // of frames, and when the picture suddenly goes dark, hold one from just
   // before the phone touched down: the surface it is now lying on.
-  const still = document.getElementById('still');
+  const still = document.getElementById('still'), diag = document.getElementById('diag');
   const probe = document.createElement('canvas'); probe.width = probe.height = 16;
   const pctx = probe.getContext('2d', { willReadFrequently: true });
   const ring = [];
@@ -419,7 +462,7 @@
     return t => out.reduce((best, q) => Math.abs(q.t - t) < Math.abs(best.t - t) ? q : best).h;
   }
   function refine(T, top) {
-    if (!frozen) return;
+    if (!frozen || !video.videoWidth) return;
     const heightAt = heightsBefore(T);
     if (!heightAt) return;
     const lit = ring.filter(f => f && f.t && f.t < T - 150 && f.luma >= top * 0.7);
