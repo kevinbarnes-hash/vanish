@@ -119,7 +119,7 @@
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
-    <div id="ver">v16</div>
+    <div id="ver">v17</div>
   </div>
 </div>
 
@@ -260,7 +260,7 @@
     lean.y = clamp(tilt.y, -0.6, 0.6);
   }
 
-  let lastError = '', fitFix = 1, lastFitCheck = 0;
+  let lastError = '', lastFitCheck = 0, heldInfo = '';
   function frame() {
     try { render(); } catch (e) { lastError = String(e && e.message || e).slice(0, 60); }
     requestAnimationFrame(frame);
@@ -304,7 +304,7 @@
     const now = performance.now();
     if (now - lastFitCheck > 400) {
       lastFitCheck = now;
-      diag.textContent = `v16 · cam ${video.videoWidth}×${video.videoHeight} · drawn ${Math.round(dw)}×${Math.round(dh)} · screen ${W}×${H} · zoom ${cal.zoom.toFixed(2)} · ${frozen ? 'held' : 'live'}${lastError ? ' · ' + lastError : ''}`;
+      diag.textContent = `v17 · cam ${video.videoWidth}×${video.videoHeight} · drawn ${Math.round(dw)}×${Math.round(dh)} · screen ${W}×${H} · zoom ${cal.zoom.toFixed(2)} · ${frozen ? 'held' + heldInfo : 'live'}${lastError ? ' · ' + lastError : ''}`;
     }
   }
 
@@ -339,19 +339,37 @@
           (lyingFlat && luma < 30 && best > luma * 1.8)) { darkLuma = luma; return freeze(now); }
       // The reference follows brightening quickly and dimming slowly.
       lumaRef = lumaRef ? lumaRef + (luma - lumaRef) * (luma > lumaRef ? 0.08 : 0.01) : luma;
-      if (now - lastSnap > 250) { lastSnap = now; snap(now, luma); }
+      if (now - lastSnap > 300) { lastSnap = now; snap(now, luma); }
     } else if (luma > Math.max(14, darkLuma * 2.2, Math.min(lumaRef * 0.55, 60))) {
       if (++brightRun >= 3) { frozen = false; brightRun = 0; cal = calLive; stage.classList.remove('frozen'); }
     } else brightRun = 0;
   }
+  // How crisp the current frame is: total brightness change between
+  // neighbouring pixels of a small copy. Motion blur and missed focus lower it.
+  const sprobe = document.createElement('canvas'); sprobe.width = sprobe.height = 64;
+  const sctx = sprobe.getContext('2d', { willReadFrequently: true });
+  function sharpness() {
+    try {
+      // Sample the middle of the frame at close to full detail.
+      const vw = video.videoWidth, vh = video.videoHeight, side = Math.min(vw, vh, 256);
+      sctx.drawImage(video, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, 64, 64);
+      const d = sctx.getImageData(0, 0, 64, 64).data;
+      let sum = 0;
+      for (let y = 0; y < 63; y++) for (let x = 0; x < 63; x++) {
+        const i = (y * 64 + x) * 4, v = d[i] + d[i + 1] + d[i + 2];
+        sum += Math.abs(v - (d[i + 4] + d[i + 5] + d[i + 6])) + Math.abs(v - (d[i + 256] + d[i + 257] + d[i + 258]));
+      }
+      return sum / 3969;
+    } catch (e) { return 0; }
+  }
   function snap(now, luma) {
-    const k = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight));
+    const k = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
     const w = Math.round(video.videoWidth * k), h = Math.round(video.videoHeight * k);
-    let slot = ring[ringI % 12];
-    if (!slot) slot = ring[ringI % 12] = { c: document.createElement('canvas') };
+    let slot = ring[ringI % 8];
+    if (!slot) slot = ring[ringI % 8] = { c: document.createElement('canvas') };
     ringI++;
     if (slot.c.width !== w || slot.c.height !== h) { slot.c.width = w; slot.c.height = h; }
-    try { slot.c.getContext('2d').drawImage(video, 0, 0, w, h); slot.t = now; slot.luma = luma; slot.hover = lyingFlat && spin < 25; } catch (e) { slot.t = 0; }
+    try { slot.c.getContext('2d').drawImage(video, 0, 0, w, h); slot.t = now; slot.luma = luma; slot.hover = lyingFlat && spin < 25; slot.sharp = sharpness(); } catch (e) { slot.t = 0; }
   }
   const showStill = f => {
     still.width = f.c.width; still.height = f.c.height;
@@ -431,7 +449,8 @@
     const top = Math.max(...usable.map(f => f.luma));
     const lit = usable.filter(f => now - f.t > 500 && f.luma >= top * 0.7);
     const near = (list, age) => list.sort((a, b) => Math.abs(now - a.t - age) - Math.abs(now - b.t - age))[0];
-    showStill(near(lit.filter(f => f.hover), 1500) || near(lit, 1200) || usable.sort((a, b) => b.luma - a.luma)[0]);
+    const crisp = list => list.sort((a, b) => b.sharp - a.sharp)[0];
+    showStill(crisp(lit.filter(f => f.hover)) || crisp(lit) || near(lit, 1200) || usable.sort((a, b) => b.luma - a.luma)[0]);
     frozen = true; brightRun = 0; autoZoom = 0;
     if (calSurf.x == null) surfDefault();
     cal = calSurf;
@@ -470,7 +489,9 @@
     lit.forEach(f => { f.h = heightAt(f.t); });
     // About 20 cm is the closest the camera can be and still see the whole
     // area the phone will cover (it looks out from the top corner).
-    const ok = lit.filter(f => f.h >= 150 && f.h <= 450).sort((a, b) => Math.abs(a.h - 210) - Math.abs(b.h - 210))[0];
+    // Among frames from a workable height, take the crispest, leaning toward 20 to 25 cm.
+    const worth = f => (f.sharp || 0) * (1 - Math.min(0.6, Math.abs(f.h - 230) / 400));
+    const ok = lit.filter(f => f.h >= 150 && f.h <= 450).sort((a, b) => worth(b) - worth(a))[0];
     const pick = ok || lit.filter(f => f.h >= 110 && f.h <= 700).sort((a, b) => b.h - a.h)[0];
     if (!pick) return;
     showStill(pick);
@@ -483,6 +504,7 @@
     calSurf.zoom = clamp(autoZoom * (calSurf.gain || 1), MIN_ZOOM, MAX_ZOOM);
     limitOffset();
     flashHint(2600, 'Surface captured from about ' + Math.round(pick.h / 10) + ' cm');
+    heldInfo = ` · held ${pick.c.width}×${pick.c.height} from ${Math.round(pick.h / 10)}cm sharp ${Math.round(pick.sharp)}`;
   }
 
   // The phone drawn as a hollow shell. The wall between the screen edge and
