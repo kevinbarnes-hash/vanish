@@ -115,7 +115,7 @@
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
-    <div id="ver">v11</div>
+    <div id="ver">v12</div>
   </div>
 </div>
 
@@ -132,9 +132,19 @@
   const MIN_ZOOM = 1, MAX_ZOOM = 8;
 
   // Calibration the viewer sets by hand; remembered on this device.
-  const cal = { zoom: 3, x: 0, y: 0 };
-  try { Object.assign(cal, JSON.parse(localStorage.getItem('vanish-cal') || '{}')); } catch (e) {}
-  const save = () => { try { localStorage.setItem('vanish-cal', JSON.stringify(cal)); } catch (e) {} };
+  // Two calibrations: one for holding the phone up, one for when it lies on a
+  // surface. Lying down, the picture has to be life-size and shifted, because
+  // the camera sits in the phone's top corner, not behind the middle of the screen.
+  const calLive = { zoom: 3, x: 0, y: 0 };
+  const calSurf = { zoom: 2.6, x: null, y: null };
+  try { Object.assign(calLive, JSON.parse(localStorage.getItem('vanish-cal') || '{}')); } catch (e) {}
+  try { Object.assign(calSurf, JSON.parse(localStorage.getItem('vanish-cal-surface') || '{}')); } catch (e) {}
+  let cal = calLive;
+  const surfDefault = () => { calSurf.x = stage.clientWidth * 0.22; calSurf.y = -stage.clientHeight * 0.3; };
+  const save = () => { try {
+    localStorage.setItem('vanish-cal', JSON.stringify(calLive));
+    localStorage.setItem('vanish-cal-surface', JSON.stringify(calSurf));
+  } catch (e) {} };
 
   // Tilt since the last re-centre, in radians, integrated from the gyroscope.
   const tilt = { x: 0, y: 0 };
@@ -198,6 +208,8 @@
   function onMotion(e) {
     const a = e.accelerationIncludingGravity;
     if (a && a.z != null) lyingFlat = Math.abs(a.z) > 8.6 && Math.hypot(a.x, a.y) < 3;
+    const rr = e.rotationRate;
+    if (rr && rr.alpha != null) spin += (Math.hypot(rr.alpha, rr.beta, rr.gamma || 0) - spin) * 0.2;
     const r = e.rotationRate;
     if (!r || r.alpha == null) return;
     const now = e.timeStamp;
@@ -226,6 +238,7 @@
     // Turning the phone pans the camera; slide the picture the other way so
     // what is straight behind the screen stays put.
     const f = (Math.max(dw, dh) / 2) / Math.tan(LONG_FOV / 2);
+    if (frozen) tilt.x = tilt.y = 0;
     let sx = -f * Math.tan(tilt.y), sy = -f * Math.tan(tilt.x);
 
     // Keep within the picture, and stop the tilt winding up past the edge.
@@ -251,7 +264,7 @@
   const probe = document.createElement('canvas'); probe.width = probe.height = 16;
   const pctx = probe.getContext('2d', { willReadFrequently: true });
   const ring = [];
-  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0, lyingFlat = false, darkLuma = 0;
+  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0, lyingFlat = false, darkLuma = 0, spin = 0;
 
   function watchLight(now) {
     if (!video.videoWidth || now - lastProbe < 100) return;
@@ -274,28 +287,33 @@
       lumaRef = lumaRef ? lumaRef + (luma - lumaRef) * (luma > lumaRef ? 0.08 : 0.01) : luma;
       if (now - lastSnap > 250) { lastSnap = now; snap(now, luma); }
     } else if (luma > Math.max(14, darkLuma * 2.2, Math.min(lumaRef * 0.55, 60))) {
-      if (++brightRun >= 3) { frozen = false; brightRun = 0; stage.classList.remove('frozen'); }
+      if (++brightRun >= 3) { frozen = false; brightRun = 0; cal = calLive; stage.classList.remove('frozen'); }
     } else brightRun = 0;
   }
   function snap(now, luma) {
-    const k = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+    const k = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight));
     const w = Math.round(video.videoWidth * k), h = Math.round(video.videoHeight * k);
-    let slot = ring[ringI % 6];
-    if (!slot) slot = ring[ringI % 6] = { c: document.createElement('canvas') };
+    let slot = ring[ringI % 12];
+    if (!slot) slot = ring[ringI % 12] = { c: document.createElement('canvas') };
     ringI++;
     if (slot.c.width !== w || slot.c.height !== h) { slot.c.width = w; slot.c.height = h; }
-    try { slot.c.getContext('2d').drawImage(video, 0, 0, w, h); slot.t = now; slot.luma = luma; } catch (e) { slot.t = 0; }
+    try { slot.c.getContext('2d').drawImage(video, 0, 0, w, h); slot.t = now; slot.luma = luma; slot.hover = lyingFlat && spin < 25; } catch (e) { slot.t = 0; }
   }
   function freeze(now) {
     const usable = ring.filter(f => f && f.t);
     if (!usable.length) return;
-    // Newest frame that is at least half a second old and still properly lit; failing that, the brightest.
+    // The best frame is one taken while the phone hovered flat and steady over
+    // the surface, about a second and a half before it touched down: high
+    // enough to be in focus and to cover the whole area under the phone.
     const top = Math.max(...usable.map(f => f.luma));
-    const good = usable.filter(f => now - f.t > 500 && f.luma >= top * 0.7).sort((a, b) => b.t - a.t)[0];
-    const pick = good || usable.sort((a, b) => b.luma - a.luma)[0];
+    const lit = usable.filter(f => now - f.t > 500 && f.luma >= top * 0.7);
+    const near = (list, age) => list.sort((a, b) => Math.abs(now - a.t - age) - Math.abs(now - b.t - age))[0];
+    const pick = near(lit.filter(f => f.hover), 1500) || near(lit, 1200) || usable.sort((a, b) => b.luma - a.luma)[0];
     still.width = pick.c.width; still.height = pick.c.height;
     still.getContext('2d').drawImage(pick.c, 0, 0);
     frozen = true; brightRun = 0;
+    if (calSurf.x == null) surfDefault();
+    cal = calSurf;
     stage.classList.add('frozen');
   }
 
@@ -518,7 +536,7 @@
       if (moved) { limitOffset(); save(); }
       else if (e.type === 'pointerup') {
         const now = performance.now();
-        if (now - lastTap < 320) { tilt.x = tilt.y = 0; lean.x = lean.y = 0; cal.x = cal.y = 0; save(); lastTap = 0; }
+        if (now - lastTap < 320) { tilt.x = tilt.y = 0; lean.x = lean.y = 0; if (frozen) surfDefault(); else cal.x = cal.y = 0; save(); lastTap = 0; }
         else { lastTap = now; flashHint(2600); }
       }
     }
