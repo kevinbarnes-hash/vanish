@@ -28,12 +28,14 @@
   html.app #stage { position: absolute; }
   #ver { position: absolute; bottom: calc(10px + env(safe-area-inset-bottom)); left: 0; right: 0; text-align: center; font-size: 11px; color: #4d5b66; }
   #stage { position: fixed; top: 0; left: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
-  video {
+  video, #still {
     position: absolute; left: 50%; top: 50%; width: 100%; height: 100%;
     object-fit: fill; transform-origin: 50% 50%; transform: translate(-50%, -50%); will-change: transform;
     opacity: 0; transition: opacity .9s ease;
   }
   .live video { opacity: 1; }
+  #still { transition: opacity .25s ease; }
+  .live.frozen #still { opacity: 1; }
   #rim { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; opacity: 0; transition: opacity .9s ease; }
   .live #rim { opacity: 1; }
 
@@ -85,6 +87,7 @@
 <body>
 <div id="stage">
   <video id="cam" playsinline muted autoplay></video>
+  <canvas id="still"></canvas>
   <canvas id="rim"></canvas>
   <div id="shimmer"></div>
   <div id="hint">Pinch to match scale · drag to line up · double-tap to re-centre</div>
@@ -92,7 +95,7 @@
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
-    <div id="ver">v8</div>
+    <div id="ver">v9</div>
   </div>
 </div>
 
@@ -211,9 +214,60 @@
     const bw = Math.round(vw * cover) + 'px', bh = Math.round(vh * cover) + 'px';
     if (video.style.width !== bw) video.style.width = bw;
     if (video.style.height !== bh) video.style.height = bh;
-    video.style.transform = `translate(-50%,-50%) translate3d(${cx.toFixed(1)}px,${cy.toFixed(1)}px,0) scale(${cal.zoom.toFixed(3)})`;
+    watchLight(performance.now());
+    still.style.width = bw; still.style.height = bh;
+    still.style.transform = video.style.transform = `translate(-50%,-50%) translate3d(${cx.toFixed(1)}px,${cy.toFixed(1)}px,0) scale(${cal.zoom.toFixed(3)})`;
     drawRim(W, H, { cx, cy, s: cover * cal.zoom, vw, vh });
     requestAnimationFrame(frame);
+  }
+
+  // Laid on a surface the camera sees nothing. So keep the last second or two
+  // of frames, and when the picture suddenly goes dark, hold one from just
+  // before the phone touched down: the surface it is now lying on.
+  const still = document.getElementById('still');
+  const probe = document.createElement('canvas'); probe.width = probe.height = 16;
+  const pctx = probe.getContext('2d', { willReadFrequently: true });
+  const ring = [];
+  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0;
+
+  function watchLight(now) {
+    if (!video.videoWidth || now - lastProbe < 100) return;
+    lastProbe = now;
+    let luma = 0;
+    try {
+      pctx.drawImage(video, 0, 0, 16, 16);
+      const d = pctx.getImageData(0, 0, 16, 16).data;
+      for (let i = 0; i < d.length; i += 4) luma += d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11;
+      luma /= 256;
+    } catch (e) { return; }
+    if (!frozen) {
+      // Dark compared with how bright the scene has been, not just dark: a dim room must not trigger it.
+      if (lumaRef > 12 && luma < Math.min(40, lumaRef * 0.3)) return freeze(now);
+      lumaRef = lumaRef ? lumaRef + (luma - lumaRef) * 0.03 : luma;
+      if (now - lastSnap > 250) { lastSnap = now; snap(now, luma); }
+    } else if (luma > Math.max(14, lumaRef * 0.55)) {
+      if (++brightRun >= 3) { frozen = false; brightRun = 0; stage.classList.remove('frozen'); }
+    } else brightRun = 0;
+  }
+  function snap(now, luma) {
+    const k = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+    const w = Math.round(video.videoWidth * k), h = Math.round(video.videoHeight * k);
+    let slot = ring[ringI % 6];
+    if (!slot) slot = ring[ringI % 6] = { c: document.createElement('canvas') };
+    ringI++;
+    if (slot.c.width !== w || slot.c.height !== h) { slot.c.width = w; slot.c.height = h; }
+    try { slot.c.getContext('2d').drawImage(video, 0, 0, w, h); slot.t = now; slot.luma = luma; } catch (e) { slot.t = 0; }
+  }
+  function freeze(now) {
+    const usable = ring.filter(f => f && f.t);
+    if (!usable.length) return;
+    // Newest frame that is at least half a second old and still properly lit; failing that, the brightest.
+    const good = usable.filter(f => now - f.t > 500 && f.luma >= lumaRef * 0.75).sort((a, b) => b.t - a.t)[0];
+    const pick = good || usable.sort((a, b) => b.luma - a.luma)[0];
+    still.width = pick.c.width; still.height = pick.c.height;
+    still.getContext('2d').drawImage(pick.c, 0, 0);
+    frozen = true; brightRun = 0;
+    stage.classList.add('frozen');
   }
 
   // The phone drawn as a hollow shell. The wall between the screen edge and
@@ -321,7 +375,7 @@
       plate('B', 0.55, 0.8, 0.12 + i * 0.045, 0.14 + i * 0.045, 'rgba(0,0,0,.6)');
     }
     // The scene mirrored faintly in the walls, as polished metal and glass would.
-    if (view && video.videoWidth) {
+    if (view && video.videoWidth && !frozen) {
       const k = 2.4;
       const scene = (ax, ay, aw, ah, dx, dy, dw, dh) => {
         let u = view.vw / 2 + (ax - W / 2 - view.cx) / view.s, v = view.vh / 2 + (ay - H / 2 - view.cy) / view.s;
