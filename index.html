@@ -218,7 +218,8 @@
   function material(t, i) {
     // One continuous wall, front edge to back, with a steep fall-off into the
     // dark: the darkening is what reads as depth. No rings partway down.
-    const v = (165 - 153 * Math.pow(t, 0.5)) * groove[i % 96];
+    if (t < 0.07) return [96, 100, 106];             // thin lit edge where the front glass ends
+    const v = (46 - 41 * Math.pow(t, 0.5)) * groove[i % 96];
     return [v, v * 1.03, v * 1.08];
   }
 
@@ -234,7 +235,7 @@
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
 
-    const depth = Math.round(Math.min(W, H) * 0.068);
+    const depth = Math.round(Math.min(W, H) * 0.042);
     const rIn = Math.min(W, H) * 0.075;
     const rOut = fullScreen() ? Math.min(W, H) * 0.14 : Math.min(W, H) * 0.035;
     const ox = clamp(-depth * 3.2 * Math.tan(lean.y), -depth * 0.8, depth * 0.8);
@@ -300,7 +301,7 @@
       g.closePath(); g.fillStyle = fill; g.fill();
       if (edge) { g.strokeStyle = edge; g.lineWidth = 0.75; g.stroke(); }
     };
-    const dark = 'rgba(0,0,0,.5)', hi = 'rgba(255,255,255,.16)';
+    const dark = 'rgba(0,0,0,.55)', hi = 'rgba(255,255,255,.07)';
     plate('R', 0.4, 0.85, 0.24, 0.35, dark, hi);                    // side button
     plate('L', 0.4, 0.85, 0.15, 0.19, dark, hi);                    // action button
     plate('L', 0.4, 0.85, 0.24, 0.31, dark, hi);                    // volume up
@@ -310,16 +311,6 @@
       plate('B', 0.55, 0.8, 0.66 + i * 0.045, 0.68 + i * 0.045, 'rgba(0,0,0,.6)');
       plate('B', 0.55, 0.8, 0.12 + i * 0.045, 0.14 + i * 0.045, 'rgba(0,0,0,.6)');
     }
-    for (const side of ['L', 'R', 'T', 'B']) {                       // structural ribs
-      // Evenly spaced lines running front to back: they converge, which shows the perspective.
-      const fs = side === 'T' ? [0.1, 0.3, 0.5, 0.7, 0.9] : side === 'B' ? [0.02, 0.98]
-        : [0.02, 0.09, 0.47, 0.54, 0.61, 0.68, 0.75, 0.82, 0.89, 0.96];
-      for (const f of fs) {
-        plate(side, 0.04, 0.97, f - 0.003, f + 0.003, 'rgba(0,0,0,.5)');
-        plate(side, 0.04, 0.97, f + 0.003, f + 0.006, 'rgba(255,255,255,.14)');
-      }
-    }
-
     // The scene mirrored faintly in the walls, as polished metal and glass would.
     if (view && video.videoWidth) {
       const k = 2.4;
