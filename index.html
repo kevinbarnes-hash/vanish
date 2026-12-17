@@ -78,6 +78,18 @@
     border-radius: 18px; pointer-events: none; opacity: 0; transition: opacity .4s ease;
   }
   #hint.show { opacity: 1; }
+
+  #shot {
+    position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+    padding: calc(20px + env(safe-area-inset-top)) 24px calc(20px + env(safe-area-inset-bottom));
+    background: rgba(4,6,8,.82); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+  }
+  #shot.open { display: flex; }
+  #shot img { max-height: 62%; max-width: 70%; border-radius: 22px; box-shadow: 0 12px 50px rgba(0,0,0,.7); -webkit-touch-callout: default; }
+  #shot p { margin: 0; max-width: 32ch; text-align: center; font-size: 14px; line-height: 1.45; color: #a9b8c2; text-wrap: balance; }
+  #shot .row { display: flex; gap: 12px; }
+  #shot button { font: inherit; font-size: 15px; padding: 12px 20px; border-radius: 999px; border: 1px solid rgba(159,196,216,.45); background: rgba(159,196,216,.1); color: #e8eef2; }
+  #shot #shotSave { background: #dfeaf1; color: #0b1116; border-color: transparent; font-weight: 600; }
   @media (prefers-reduced-motion: reduce) {
     video, #start, #hint { transition: none; }
     .live #shimmer { animation: none; }
@@ -90,12 +102,20 @@
   <canvas id="still"></canvas>
   <canvas id="rim"></canvas>
   <div id="shimmer"></div>
-  <div id="hint">Pinch to match scale · drag to line up · double-tap to re-centre</div>
+  <div id="hint">Pinch to match scale · drag to line up · double-tap to re-centre · hold for a Lock Screen picture</div>
+  <div id="shot">
+    <img id="shotImg" alt="Lock Screen picture of the current view">
+    <p id="shotMsg"></p>
+    <div class="row">
+      <button id="shotSave" type="button">Save picture</button>
+      <button id="shotDone" type="button">Done</button>
+    </div>
+  </div>
   <div id="start">
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
-    <div id="ver">v9</div>
+    <div id="ver">v11</div>
   </div>
 </div>
 
@@ -176,6 +196,8 @@
   });
 
   function onMotion(e) {
+    const a = e.accelerationIncludingGravity;
+    if (a && a.z != null) lyingFlat = Math.abs(a.z) > 8.6 && Math.hypot(a.x, a.y) < 3;
     const r = e.rotationRate;
     if (!r || r.alpha == null) return;
     const now = e.timeStamp;
@@ -217,6 +239,7 @@
     watchLight(performance.now());
     still.style.width = bw; still.style.height = bh;
     still.style.transform = video.style.transform = `translate(-50%,-50%) translate3d(${cx.toFixed(1)}px,${cy.toFixed(1)}px,0) scale(${cal.zoom.toFixed(3)})`;
+    lastView = { W, H, cx, cy, dw, dh };
     drawRim(W, H, { cx, cy, s: cover * cal.zoom, vw, vh });
     requestAnimationFrame(frame);
   }
@@ -228,7 +251,7 @@
   const probe = document.createElement('canvas'); probe.width = probe.height = 16;
   const pctx = probe.getContext('2d', { willReadFrequently: true });
   const ring = [];
-  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0;
+  let ringI = 0, lumaRef = 0, frozen = false, lastProbe = 0, lastSnap = 0, brightRun = 0, lyingFlat = false, darkLuma = 0;
 
   function watchLight(now) {
     if (!video.videoWidth || now - lastProbe < 100) return;
@@ -242,10 +265,15 @@
     } catch (e) { return; }
     if (!frozen) {
       // Dark compared with how bright the scene has been, not just dark: a dim room must not trigger it.
-      if (lumaRef > 12 && luma < Math.min(40, lumaRef * 0.3)) return freeze(now);
-      lumaRef = lumaRef ? lumaRef + (luma - lumaRef) * 0.03 : luma;
+      // Lying flat on something is a second signal, so a slow set-down still counts.
+      const best = ring.reduce((m, f) => f && f.t && now - f.t < 4000 ? Math.max(m, f.luma) : m, 0);
+      if ((lumaRef > 12 && luma < Math.min(40, lumaRef * 0.3)) ||
+          (best > 12 && luma < Math.min(40, best * 0.35)) ||
+          (lyingFlat && luma < 30 && best > luma * 1.8)) { darkLuma = luma; return freeze(now); }
+      // The reference follows brightening quickly and dimming slowly.
+      lumaRef = lumaRef ? lumaRef + (luma - lumaRef) * (luma > lumaRef ? 0.08 : 0.01) : luma;
       if (now - lastSnap > 250) { lastSnap = now; snap(now, luma); }
-    } else if (luma > Math.max(14, lumaRef * 0.55)) {
+    } else if (luma > Math.max(14, darkLuma * 2.2, Math.min(lumaRef * 0.55, 60))) {
       if (++brightRun >= 3) { frozen = false; brightRun = 0; stage.classList.remove('frozen'); }
     } else brightRun = 0;
   }
@@ -262,7 +290,8 @@
     const usable = ring.filter(f => f && f.t);
     if (!usable.length) return;
     // Newest frame that is at least half a second old and still properly lit; failing that, the brightest.
-    const good = usable.filter(f => now - f.t > 500 && f.luma >= lumaRef * 0.75).sort((a, b) => b.t - a.t)[0];
+    const top = Math.max(...usable.map(f => f.luma));
+    const good = usable.filter(f => now - f.t > 500 && f.luma >= top * 0.7).sort((a, b) => b.t - a.t)[0];
     const pick = good || usable.sort((a, b) => b.luma - a.luma)[0];
     still.width = pick.c.width; still.height = pick.c.height;
     still.getContext('2d').drawImage(pick.c, 0, 0);
@@ -424,12 +453,50 @@
 
   // Gestures: one finger drags, two pinch, double-tap re-centres.
   const pts = new Map();
+  let lastView = null, holdTimer = 0, travel = 0;
+
+  // Hold a finger still: bake the current view and the phone's inner walls
+  // into one screen-sized picture, to save and set as the Lock Screen.
+  const shot = document.getElementById('shot'), shotImg = document.getElementById('shotImg');
+  const shotMsg = document.getElementById('shotMsg'), shotSave = document.getElementById('shotSave');
+  let shotFile = null;
+  function capture() {
+    if (!lastView || !video.videoWidth) return;
+    const v = lastView, k = Math.min(window.devicePixelRatio || 1, 3);
+    const c = document.createElement('canvas');
+    c.width = Math.round(v.W * k); c.height = Math.round(v.H * k);
+    const g = c.getContext('2d');
+    g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+    g.scale(k, k);
+    try {
+      g.drawImage(frozen ? still : video, v.W / 2 + v.cx - v.dw / 2, v.H / 2 + v.cy - v.dh / 2, v.dw, v.dh);
+      g.drawImage(rim, 0, 0, v.W, v.H);
+    } catch (e) { return; }
+    c.toBlob(blob => {
+      if (!blob) return;
+      if (shotImg.src) URL.revokeObjectURL(shotImg.src);
+      shotImg.src = URL.createObjectURL(blob);
+      shotFile = new File([blob], 'vanish-lock-screen.jpg', { type: 'image/jpeg' });
+      const canShare = !!(navigator.canShare && navigator.canShare({ files: [shotFile] }));
+      shotSave.style.display = canShare ? '' : 'none';
+      shotMsg.textContent = canShare
+        ? 'Save this to Photos, then set it as your Lock Screen wallpaper.'
+        : 'Touch and hold the picture and choose Save to Photos, then set it as your Lock Screen wallpaper.';
+      shot.classList.add('open');
+    }, 'image/jpeg', 0.92);
+  }
+  shotSave.addEventListener('click', () => {
+    if (shotFile) navigator.share({ files: [shotFile] }).catch(() => {});
+  });
+  document.getElementById('shotDone').addEventListener('click', () => shot.classList.remove('open'));
   let pinch = null, moved = false, lastTap = 0, hintTimer = 0;
 
   stage.addEventListener('pointerdown', e => {
-    if (!stage.classList.contains('live')) return;
+    if (!stage.classList.contains('live') || shot.classList.contains('open')) return;
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    moved = false;
+    moved = false; travel = 0;
+    clearTimeout(holdTimer);
+    if (pts.size === 1) holdTimer = setTimeout(() => { if (pts.size === 1 && travel < 10) { moved = true; capture(); } }, 700);
     if (pts.size === 2) pinch = { d: spread(), zoom: cal.zoom };
   });
   stage.addEventListener('pointermove', e => {
@@ -437,12 +504,15 @@
     if (!p) return;
     const dx = e.clientX - p.x, dy = e.clientY - p.y;
     p.x = e.clientX; p.y = e.clientY;
-    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    travel += Math.abs(dx) + Math.abs(dy);
+    if (travel > 6) moved = true;
+    if (travel >= 10) clearTimeout(holdTimer);
     if (pts.size === 1) { cal.x += dx; cal.y += dy; }
     else if (pinch) cal.zoom = clamp(pinch.zoom * spread() / pinch.d, MIN_ZOOM, MAX_ZOOM);
   });
   const up = e => {
     if (!pts.delete(e.pointerId)) return;
+    clearTimeout(holdTimer);
     if (pts.size < 2) pinch = null;
     if (pts.size === 0) {
       if (moved) { limitOffset(); save(); }
