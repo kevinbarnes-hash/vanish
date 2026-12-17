@@ -22,6 +22,11 @@
   /* Installed on an iPhone Home Screen, the page is laid out one status bar
      short of the screen; the extra height (and the script below) fills it. */
   html { height: calc(100% + env(safe-area-inset-top)); }
+  /* In that mode the short viewport must not clip: let the page be taller
+     than it and paint past its bottom edge. */
+  html.app, html.app body { overflow: visible; height: auto; min-height: 100vh; }
+  html.app #stage { position: absolute; }
+  #ver { position: absolute; bottom: calc(10px + env(safe-area-inset-bottom)); left: 0; right: 0; text-align: center; font-size: 11px; color: #4d5b66; }
   #stage { position: fixed; top: 0; left: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
   video {
     position: absolute; left: 50%; top: 50%; width: 100%; height: 100%;
@@ -87,6 +92,7 @@
     <h1>Vanish</h1>
     <button id="go" type="button">Engage</button>
     <div id="msg">Hold the phone up and look through it.</div>
+    <div id="ver">v8</div>
   </div>
 </div>
 
@@ -416,11 +422,15 @@
   // Home Screen app on iOS: cover the physical screen, top to bottom.
   function fillScreen() {
     if (navigator.standalone !== true) return;
+    document.documentElement.classList.add('app');
+    window.scrollTo(0, 0);
     const portrait = window.innerHeight >= window.innerWidth;
     const full = portrait ? Math.max(screen.width, screen.height) : Math.min(screen.width, screen.height);
     stage.style.height = Math.max(full, window.innerHeight) + 'px';
   }
   fillScreen();
+  window.addEventListener('scroll', () => { if (window.scrollY) window.scrollTo(0, 0); });
+  document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
   window.addEventListener('resize', fillScreen);
   window.addEventListener('orientationchange', () => setTimeout(fillScreen, 300));
 
