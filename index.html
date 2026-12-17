@@ -211,19 +211,20 @@
   // the rear opening is built from nested rounded rings, each one a slice of
   // the phone's cross-section, so the corners come out moulded and the whole
   // tub shifts in perspective as the phone turns.
-  const Q = 0.6;                                   // perspective strength
+  const Q = 1.3;                                   // perspective strength
   const persp = t => t * (1 + Q) / (1 + Q * t);
   const groove = Array.from({ length: 96 }, (_, i) => 1 + 0.05 * Math.sin(i * 12.9898) * Math.cos(i * 4.1414));
 
   // Cross-section, front (t=0) to back (t=1): polished lip, black display
   // stack, bright ledge, machined chassis darkening with depth, rear lip.
   function material(t, i) {
-    if (t < 0.045) return [205, 210, 216];
-    if (t < 0.27) { const v = 9 + 14 * (t - 0.045) / 0.225; return [v, v + 1, v + 3]; }
-    if (t < 0.30) return [168, 174, 181];
-    if (t < 0.33) return [34, 36, 40];
-    if (t > 0.965) return [176, 183, 191];
-    const d = (t - 0.33) / 0.635, v = (104 - 70 * Math.pow(d, 0.8)) * groove[i % 96];
+    if (t < 0.05) return [225, 230, 236];
+    if (t < 0.16) { const v = 8 + 10 * (t - 0.05) / 0.11; return [v, v + 1, v + 3]; }
+    if (t < 0.20) return [190, 196, 203];
+    if (t < 0.23) return [26, 28, 32];
+    if (t > 0.955) return [150, 157, 166];
+    // Steep fall-off into the back: the darkening is what reads as depth.
+    const d = (t - 0.23) / 0.725, v = (150 - 138 * Math.pow(d, 0.55)) * groove[i % 96];
     return [v, v * 1.03, v * 1.08];
   }
 
@@ -239,11 +240,11 @@
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
 
-    const depth = Math.round(Math.min(W, H) * 0.115);
+    const depth = Math.round(Math.min(W, H) * 0.068);
     const rIn = Math.min(W, H) * 0.075;
     const rOut = fullScreen() ? Math.min(W, H) * 0.14 : Math.min(W, H) * 0.035;
-    const ox = clamp(-depth * 1.8 * Math.tan(lean.y), -depth * 0.6, depth * 0.6);
-    const oy = clamp(-depth * 1.8 * Math.tan(lean.x), -depth * 0.6, depth * 0.6);
+    const ox = clamp(-depth * 3.2 * Math.tan(lean.y), -depth * 0.8, depth * 0.8);
+    const oy = clamp(-depth * 3.2 * Math.tan(lean.x), -depth * 0.8, depth * 0.8);
     const fx = ox / depth, fy = oy / depth;
 
     const ring = t => {
@@ -262,8 +263,8 @@
     // so the top wall sits in shadow and the bottom one catches it. A wall
     // turned toward the viewer brightens.
     const lit = {
-      T: 0.5 * (1 + 0.5 * fy), B: 1.25 * (1 - 0.3 * fy),
-      L: 0.78 * (1 + 0.4 * fx), R: 1.0 * (1 - 0.4 * fx)
+      T: 0.4 * (1 + 0.6 * fy), B: 1.4 * (1 - 0.35 * fy),
+      L: 0.7 * (1 + 0.5 * fx), R: 1.05 * (1 - 0.5 * fx)
     };
     const rgb = (c, k) => `rgb(${Math.min(255, c[0] * k) | 0},${Math.min(255, c[1] * k) | 0},${Math.min(255, c[2] * k) | 0})`;
 
@@ -271,7 +272,7 @@
     g.beginPath(); g.rect(0, 0, W, H); trace(back); g.clip('evenodd');
     g.fillStyle = '#050607'; g.fillRect(0, 0, W, H);
 
-    const N = Math.max(24, Math.round(depth * 1.3));
+    const N = Math.max(24, Math.round(depth * 2));
     g.lineWidth = depth * (1 + Q) / N * 2 + 0.75;
     for (let i = 0; i <= N; i++) {
       const t = i / N, R = ring(t), c = material(t, i);
@@ -306,20 +307,22 @@
       if (edge) { g.strokeStyle = edge; g.lineWidth = 0.75; g.stroke(); }
     };
     const dark = 'rgba(0,0,0,.5)', hi = 'rgba(255,255,255,.16)';
-    plate('R', 0.46, 0.82, 0.24, 0.35, dark, hi);                    // side button
-    plate('L', 0.46, 0.82, 0.15, 0.19, dark, hi);                    // action button
-    plate('L', 0.46, 0.82, 0.24, 0.31, dark, hi);                    // volume up
-    plate('L', 0.46, 0.82, 0.335, 0.405, dark, hi);                  // volume down
+    plate('R', 0.4, 0.85, 0.24, 0.35, dark, hi);                    // side button
+    plate('L', 0.4, 0.85, 0.15, 0.19, dark, hi);                    // action button
+    plate('L', 0.4, 0.85, 0.24, 0.31, dark, hi);                    // volume up
+    plate('L', 0.4, 0.85, 0.335, 0.405, dark, hi);                  // volume down
     plate('B', 0.5, 0.84, 0.43, 0.57, dark, hi);                     // port
     for (let i = 0; i < 6; i++) {                                    // speaker slots
       plate('B', 0.55, 0.8, 0.66 + i * 0.045, 0.68 + i * 0.045, 'rgba(0,0,0,.6)');
       plate('B', 0.55, 0.8, 0.12 + i * 0.045, 0.14 + i * 0.045, 'rgba(0,0,0,.6)');
     }
     for (const side of ['L', 'R', 'T', 'B']) {                       // structural ribs
-      const fs = side === 'T' ? [0.2, 0.5, 0.8] : side === 'B' ? [0.03, 0.97] : [0.55, 0.7, 0.85];
+      // Evenly spaced lines running front to back: they converge, which shows the perspective.
+      const fs = side === 'T' ? [0.1, 0.3, 0.5, 0.7, 0.9] : side === 'B' ? [0.02, 0.98]
+        : [0.02, 0.09, 0.47, 0.54, 0.61, 0.68, 0.75, 0.82, 0.89, 0.96];
       for (const f of fs) {
-        plate(side, 0.36, 0.95, f - 0.004, f + 0.004, 'rgba(0,0,0,.4)');
-        plate(side, 0.36, 0.95, f + 0.004, f + 0.008, 'rgba(255,255,255,.1)');
+        plate(side, 0.24, 0.95, f - 0.003, f + 0.003, 'rgba(0,0,0,.5)');
+        plate(side, 0.24, 0.95, f + 0.003, f + 0.006, 'rgba(255,255,255,.14)');
       }
     }
 
@@ -341,13 +344,13 @@
       const B = back, wl = B.l, wr = W - B.r, wt = B.t, wb = H - B.b;
       const il = B.l + rIn, ir = B.r - rIn, it = B.t + rIn, ib = B.b - rIn;
       g.globalCompositeOperation = 'screen';
-      g.save(); wallClip([0, 0, il, it, il, ib, 0, H]); g.globalAlpha = 0.15 * lit.L;
+      g.save(); wallClip([0, 0, il, it, il, ib, 0, H]); g.globalAlpha = 0.07 * lit.L;
       g.translate(B.l, 0); g.scale(-1 / k, 1); scene(B.l, 0, wl * k, H, 0, 0, wl * k, H); g.restore();
-      g.save(); wallClip([W, 0, ir, it, ir, ib, W, H]); g.globalAlpha = 0.15 * lit.R;
+      g.save(); wallClip([W, 0, ir, it, ir, ib, W, H]); g.globalAlpha = 0.07 * lit.R;
       g.translate(B.r, 0); g.scale(-1 / k, 1); scene(B.r - wr * k, 0, wr * k, H, -wr * k, 0, wr * k, H); g.restore();
-      g.save(); wallClip([0, 0, W, 0, ir, it, il, it]); g.globalAlpha = 0.15 * lit.T;
+      g.save(); wallClip([0, 0, W, 0, ir, it, il, it]); g.globalAlpha = 0.07 * lit.T;
       g.translate(0, B.t); g.scale(1, -1 / k); scene(0, B.t, W, wt * k, 0, 0, W, wt * k); g.restore();
-      g.save(); wallClip([0, H, W, H, ir, ib, il, ib]); g.globalAlpha = 0.15 * lit.B;
+      g.save(); wallClip([0, H, W, H, ir, ib, il, ib]); g.globalAlpha = 0.07 * lit.B;
       g.translate(0, B.b); g.scale(1, -1 / k); scene(0, B.b - wb * k, W, wb * k, 0, -wb * k, W, wb * k); g.restore();
       g.globalCompositeOperation = 'source-over';
     }
@@ -356,8 +359,8 @@
     // Soft shadow just inside the rear opening, then its bright lip.
     g.save();
     g.beginPath(); trace(back); g.clip();
-    g.shadowColor = 'rgba(0,0,0,.8)'; g.shadowBlur = depth * 0.45;
-    g.strokeStyle = 'rgba(0,0,0,.7)'; g.lineWidth = 4;
+    g.shadowColor = 'rgba(0,0,0,.9)'; g.shadowBlur = depth * 0.9;
+    g.strokeStyle = 'rgba(0,0,0,.8)'; g.lineWidth = 6;
     g.beginPath(); trace(back); g.stroke();
     g.restore();
     g.strokeStyle = 'rgba(225,235,245,.55)'; g.lineWidth = 1;
